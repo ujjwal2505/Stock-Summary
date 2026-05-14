@@ -1,0 +1,63 @@
+import pytest
+import json
+from pipeline.extract import chunk_transcript, dedup_recommendations, parse_claude_response
+
+MAX_CHARS = 150_000
+
+
+def test_chunk_transcript_short():
+    text = "hello world"
+    chunks = chunk_transcript(text, MAX_CHARS)
+    assert chunks == ["hello world"]
+
+
+def test_chunk_transcript_long():
+    text = "x" * 200_000
+    chunks = chunk_transcript(text, MAX_CHARS)
+    assert len(chunks) == 2
+    assert len(chunks[0]) <= MAX_CHARS
+    assert len(chunks[1]) <= MAX_CHARS
+    assert "".join(chunks) == text
+
+
+def test_dedup_recommendations_no_overlap():
+    a = [{"stock_name": "RELIANCE", "analyst_name": "Anil"}]
+    b = [{"stock_name": "TCS", "analyst_name": "Suresh"}]
+    result = dedup_recommendations(a, b)
+    assert len(result) == 2
+
+
+def test_dedup_recommendations_with_overlap():
+    a = [{"stock_name": "RELIANCE", "analyst_name": "Anil", "action": "BUY"}]
+    b = [
+        {"stock_name": "RELIANCE", "analyst_name": "Anil", "action": "BUY"},
+        {"stock_name": "TCS", "analyst_name": "Suresh"},
+    ]
+    result = dedup_recommendations(a, b)
+    assert len(result) == 2
+
+
+def test_dedup_recommendations_case_insensitive():
+    a = [{"stock_name": "reliance", "analyst_name": "anil"}]
+    b = [{"stock_name": "RELIANCE", "analyst_name": "ANIL"}]
+    result = dedup_recommendations(a, b)
+    assert len(result) == 1
+
+
+def test_parse_claude_response_valid():
+    data = [{"stock_name": "RELIANCE", "action": "BUY"}]
+    raw = json.dumps(data)
+    result = parse_claude_response(raw)
+    assert result == data
+
+
+def test_parse_claude_response_with_markdown_fence():
+    data = [{"stock_name": "RELIANCE", "action": "BUY"}]
+    raw = f"```json\n{json.dumps(data)}\n```"
+    result = parse_claude_response(raw)
+    assert result == data
+
+
+def test_parse_claude_response_invalid():
+    with pytest.raises(ValueError, match="Failed to parse"):
+        parse_claude_response("this is not json {{{{")
