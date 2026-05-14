@@ -5,6 +5,10 @@ from pathlib import Path
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _CACHE_DIR = _PROJECT_ROOT / "cache"
 
+# Apple Silicon: MLX runs Whisper on Neural Engine + GPU — 30–60× faster than
+# openai-whisper's CPU fallback. Turbo is the distilled large-v3 variant
+# (~8× faster, ~2-3% WER increase, perfectly acceptable for downstream Claude extraction).
+MLX_WHISPER_MODEL = "mlx-community/whisper-large-v3-turbo"
 
 def _fmt_elapsed(seconds: float) -> str:
     if seconds < 60:
@@ -53,21 +57,26 @@ def transcribe_openai(audio_path: Path, api_key: str) -> str:
 
 def transcribe_local(audio_path: Path) -> str:
     try:
-        import whisper
+        import mlx_whisper
     except ImportError:
-        print("ERROR: openai-whisper not installed. Run: pip install openai-whisper torch", file=sys.stderr)
+        print("ERROR: mlx-whisper not installed. Run: pip install mlx-whisper", file=sys.stderr)
+        print("       (Requires Apple Silicon Mac and macOS 13.5+)", file=sys.stderr)
         sys.exit(1)
-    print("[transcribe] Loading local Whisper large-v3 model (this takes a moment)...")
+    size_mb = audio_path.stat().st_size / (1024 * 1024)
+    print(
+        f"[transcribe] Running mlx-whisper {MLX_WHISPER_MODEL.split('/')[-1]} on {size_mb:.1f} MB "
+        f"(translate: Hindi → English)..."
+    )
+    print("[transcribe] First run will download ~1.5 GB to ~/.cache/huggingface/")
     t0 = time.perf_counter()
-    model = whisper.load_model("large-v3")
-    load_elapsed = time.perf_counter() - t0
-    print(f"[transcribe] Model loaded in {_fmt_elapsed(load_elapsed)}")
-    print("[transcribe] Running transcription with translate task (Hindi → English)...")
-    t0 = time.perf_counter()
-    result = model.transcribe(str(audio_path), task="translate", language="hi")
-    infer_elapsed = time.perf_counter() - t0
+    result = mlx_whisper.transcribe(
+        str(audio_path),
+        path_or_hf_repo=MLX_WHISPER_MODEL,
+        task="translate",
+        language="hi")
+    elapsed = time.perf_counter() - t0
     text = result["text"].strip()
-    print(f"[transcribe] Local transcription done in {_fmt_elapsed(infer_elapsed)} ({len(text):,} chars)")
+    print(f"[transcribe] Local transcription done in {_fmt_elapsed(elapsed)} ({len(text):,} chars)")
     return text
 
 
