@@ -19,6 +19,16 @@ def test_extract_video_id_with_playlist():
     assert extract_video_id(url) == "dQw4w9WgXcQ"
 
 
+def test_extract_video_id_shorts():
+    url = "https://www.youtube.com/shorts/dQw4w9WgXcQ"
+    assert extract_video_id(url) == "dQw4w9WgXcQ"
+
+
+def test_extract_video_id_embed():
+    url = "https://www.youtube.com/embed/dQw4w9WgXcQ"
+    assert extract_video_id(url) == "dQw4w9WgXcQ"
+
+
 def test_extract_video_id_invalid():
     with pytest.raises(ValueError, match="Could not extract video ID"):
         extract_video_id("https://example.com/not-a-youtube-url")
@@ -26,7 +36,9 @@ def test_extract_video_id_invalid():
 
 def test_get_audio_cache_path():
     path = get_audio_cache_path("dQw4w9WgXcQ", "mp3")
-    assert path == Path("cache/dQw4w9WgXcQ.mp3")
+    assert path.name == "dQw4w9WgXcQ.mp3"
+    assert path.parent.name == "cache"
+    assert path.is_absolute()
 
 
 def test_check_ffmpeg_found():

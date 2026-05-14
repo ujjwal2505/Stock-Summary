@@ -2,6 +2,8 @@ import json
 import re
 import sys
 
+CLAUDE_MODEL = "claude-opus-4-7"
+
 EXTRACTION_PROMPT = """You are analyzing a transcript from a Hindi Indian stock market TV show (Zee Business) that has been translated to English. Panel members (analysts) recommend specific stocks with target prices and stop losses.
 
 Extract EVERY concrete stock recommendation into a structured list. For each recommendation, capture:
@@ -35,8 +37,9 @@ MAX_TRANSCRIPT_CHARS = 150_000
 def chunk_transcript(text: str, max_len: int = MAX_TRANSCRIPT_CHARS) -> list[str]:
     if len(text) <= max_len:
         return [text]
+    # Recursive bisection ensures every chunk stays within max_len regardless of input size
     mid = len(text) // 2
-    return [text[:mid], text[mid:]]
+    return chunk_transcript(text[:mid], max_len) + chunk_transcript(text[mid:], max_len)
 
 
 def dedup_recommendations(list1: list[dict], list2: list[dict]) -> list[dict]:
@@ -44,8 +47,8 @@ def dedup_recommendations(list1: list[dict], list2: list[dict]) -> list[dict]:
     result: list[dict] = []
     for rec in list1 + list2:
         key = (
-            rec.get("stock_name", "").lower().strip(),
-            rec.get("analyst_name", "").lower().strip(),
+            (rec.get("stock_name") or "").lower().strip(),
+            (rec.get("analyst_name") or "").lower().strip(),
         )
         if key not in seen:
             seen.add(key)
@@ -54,11 +57,16 @@ def dedup_recommendations(list1: list[dict], list2: list[dict]) -> list[dict]:
 
 
 def parse_claude_response(raw: str) -> list[dict]:
-    cleaned = re.sub(r"^```(?:json)?\s*", "", raw.strip(), flags=re.MULTILINE)
-    cleaned = re.sub(r"```\s*$", "", cleaned.strip(), flags=re.MULTILINE)
-    cleaned = cleaned.strip()
+    # Try to extract JSON array from inside a code fence first (handles ```json ... ``` with preamble)
+    fence_match = re.search(r"```(?:json)?\s*(\[.*?\])\s*```", raw, flags=re.DOTALL)
+    if fence_match:
+        json_str = fence_match.group(1)
+    else:
+        # Fall back: find the first [...] block anywhere in the response
+        bracket_match = re.search(r"\[.*\]", raw, flags=re.DOTALL)
+        json_str = bracket_match.group(0) if bracket_match else raw.strip()
     try:
-        return json.loads(cleaned)
+        return json.loads(json_str)
     except json.JSONDecodeError as e:
         raise ValueError(f"Failed to parse Claude response as JSON: {e}\n\nRaw response:\n{raw}")
 
@@ -67,9 +75,9 @@ def call_claude(transcript_chunk: str, api_key: str) -> list[dict]:
     import anthropic
     client = anthropic.Anthropic(api_key=api_key)
     prompt = EXTRACTION_PROMPT.replace("<<<TRANSCRIPT>>>", transcript_chunk)
-    print(f"[extract] Sending {len(transcript_chunk):,} chars to Claude claude-opus-4-7...")
+    print(f"[extract] Sending {len(transcript_chunk):,} chars to Claude {CLAUDE_MODEL}...")
     message = client.messages.create(
-        model="claude-opus-4-7",
+        model=CLAUDE_MODEL,
         max_tokens=8192,
         messages=[{"role": "user", "content": prompt}],
     )

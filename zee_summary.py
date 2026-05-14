@@ -8,7 +8,7 @@ from dotenv import load_dotenv
 from pipeline.download import check_ffmpeg, download_audio
 from pipeline.transcribe import transcribe
 from pipeline.extract import extract_recommendations
-from pipeline.render import format_markdown_table, write_outputs
+from pipeline.render import write_outputs
 
 
 def main() -> None:
@@ -61,8 +61,7 @@ def main() -> None:
     if not recommendations:
         print("[warn] No recommendations extracted from transcript.")
 
-    md_path, csv_path = write_outputs(meta, recommendations)
-    markdown_output = format_markdown_table(meta, recommendations)
+    md_path, csv_path, markdown_output = write_outputs(meta, recommendations)
 
     print("\n" + "=" * 70)
     print(markdown_output)

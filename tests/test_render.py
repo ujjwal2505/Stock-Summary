@@ -1,7 +1,7 @@
 import csv
 import io
 import pytest
-from pipeline.render import build_header, format_markdown_table, format_csv, sort_recommendations
+from pipeline.render import build_header, format_duration, format_markdown_table, format_csv, sort_recommendations
 
 SAMPLE_RECS = [
     {
@@ -93,3 +93,13 @@ def test_format_csv_parseable():
         "stock_name", "action", "target_price", "stop_loss",
         "timeframe", "analyst_name", "rationale", "confidence",
     }
+
+
+def test_format_duration_zero():
+    assert format_duration(0) == "0m 00s"
+
+
+def test_format_duration_negative():
+    # yt-dlp occasionally returns -1 as a sentinel; must clamp to zero
+    assert format_duration(-1) == "0m 00s"
+    assert format_duration(-3600) == "0m 00s"

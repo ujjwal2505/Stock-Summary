@@ -1,9 +1,12 @@
 import sys
 from pathlib import Path
 
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_CACHE_DIR = _PROJECT_ROOT / "cache"
+
 
 def get_transcript_cache_path(video_id: str) -> Path:
-    return Path("cache") / f"{video_id}.transcript.txt"
+    return _CACHE_DIR / f"{video_id}.transcript.txt"
 
 
 def load_cached_transcript(video_id: str) -> str | None:
@@ -15,6 +18,7 @@ def load_cached_transcript(video_id: str) -> str | None:
 
 def save_transcript_cache(video_id: str, text: str) -> None:
     path = get_transcript_cache_path(video_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
 
 
@@ -30,7 +34,7 @@ def transcribe_openai(audio_path: Path, api_key: str) -> str:
             file=f,
             response_format="text",
         )
-    return str(response).strip()
+    return response.strip()
 
 
 def transcribe_local(audio_path: Path) -> str:

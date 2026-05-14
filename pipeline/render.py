@@ -3,6 +3,9 @@ import io
 from collections import Counter
 from pathlib import Path
 
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_OUTPUT_DIR = _PROJECT_ROOT / "output"
+
 COLUMNS = ["stock_name", "action", "target_price", "stop_loss", "timeframe", "analyst_name", "rationale", "confidence"]
 
 
@@ -14,6 +17,7 @@ def sort_recommendations(recs: list[dict]) -> list[dict]:
 
 
 def format_duration(seconds: int) -> str:
+    seconds = max(0, int(seconds))
     h = seconds // 3600
     m = (seconds % 3600) // 60
     s = seconds % 60
@@ -70,11 +74,12 @@ def format_csv(recs: list[dict]) -> str:
     return output.getvalue()
 
 
-def write_outputs(meta: dict, recs: list[dict]) -> tuple[Path, Path]:
-    Path("output").mkdir(exist_ok=True)
+def write_outputs(meta: dict, recs: list[dict]) -> tuple[Path, Path, str]:
+    _OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     video_id = meta["video_id"]
-    md_path = Path("output") / f"{video_id}.md"
-    csv_path = Path("output") / f"{video_id}.csv"
-    md_path.write_text(format_markdown_table(meta, recs), encoding="utf-8")
+    md_path = _OUTPUT_DIR / f"{video_id}.md"
+    csv_path = _OUTPUT_DIR / f"{video_id}.csv"
+    md_content = format_markdown_table(meta, recs)
+    md_path.write_text(md_content, encoding="utf-8")
     csv_path.write_text(format_csv(recs), encoding="utf-8")
-    return md_path, csv_path
+    return md_path, csv_path, md_content
