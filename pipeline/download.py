@@ -1,5 +1,6 @@
 import json
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
@@ -16,6 +17,22 @@ def check_ffmpeg() -> None:
         print("  macOS:  brew install ffmpeg", file=sys.stderr)
         print("  Ubuntu: sudo apt install ffmpeg", file=sys.stderr)
         sys.exit(1)
+
+
+def parse_time(t: str) -> float:
+    """Convert time string to seconds. Accepts HH:MM:SS, MM:SS, or plain seconds."""
+    t = t.strip()
+    if ":" in t:
+        parts = t.split(":")
+        if len(parts) == 2:
+            return int(parts[0]) * 60 + float(parts[1])
+        if len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+        raise ValueError(f"Invalid time format: {t!r}")
+    try:
+        return float(t)
+    except ValueError:
+        raise ValueError(f"Invalid time format: {t!r}")
 
 
 def extract_video_id(url: str) -> str:
@@ -39,6 +56,12 @@ def get_audio_cache_path(video_id: str, ext: str) -> Path:
     return _CACHE_DIR / f"{video_id}.{ext}"
 
 
+def get_trimmed_audio_cache_path(video_id: str, start_time: float | None, end_time: float | None) -> Path:
+    start = int(start_time or 0)
+    end = f"{int(end_time)}s" if end_time is not None else "end"
+    return _CACHE_DIR / f"{video_id}_t{start}s-{end}.mp3"
+
+
 def _meta_path(video_id: str) -> Path:
     return _CACHE_DIR / f"{video_id}.meta.json"
 
@@ -57,9 +80,35 @@ def _load_meta(video_id: str) -> dict | None:
     return None
 
 
-def download_audio(url: str) -> dict:
+def _trim_audio(source: Path, video_id: str, start_time: float | None, end_time: float | None) -> Path:
+    trimmed = get_trimmed_audio_cache_path(video_id, start_time, end_time)
+    if trimmed.exists():
+        print(f"[download] Using cached trimmed audio: {trimmed.name}")
+        return trimmed
+
+    start_sec = start_time or 0.0
+    end_label = f"{int(end_time)}s" if end_time is not None else "end"
+    print(f"[download] Trimming audio to {int(start_sec)}s–{end_label}...")
+
+    cmd = ["ffmpeg", "-y"]
+    if start_sec > 0:
+        cmd += ["-ss", str(start_sec)]
+    cmd += ["-i", str(source)]
+    if end_time is not None:
+        cmd += ["-t", str(end_time - start_sec)]
+    cmd += ["-acodec", "copy", str(trimmed)]
+
+    result = subprocess.run(cmd, capture_output=True)
+    if result.returncode != 0:
+        print(f"ERROR: ffmpeg trim failed:\n{result.stderr.decode()}", file=sys.stderr)
+        sys.exit(1)
+    return trimmed
+
+
+def download_audio(url: str, start_time: float | None = None, end_time: float | None = None) -> dict:
     """Download audio as mp3 at 48kbps (~20MB/hr, under OpenAI 25MB limit).
-    Returns metadata dict: video_id, title, duration, audio_path, url."""
+    Returns metadata dict: video_id, title, duration, audio_path, url.
+    If start_time/end_time are given, trims the audio and encodes the range in video_id."""
     video_id = extract_video_id(url)
     _CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cached = get_audio_cache_path(video_id, "mp3")
@@ -76,47 +125,54 @@ def download_audio(url: str) -> dict:
                 "duration": info.get("duration", 0),
             }
             _save_meta(video_id, meta["title"], meta["duration"])
-        return {
-            "video_id": video_id,
-            "title": meta["title"],
-            "duration": meta["duration"],
-            "audio_path": cached,
-            "url": url,
+    else:
+        print(f"[download] Downloading audio for {video_id}...")
+        ydl_opts = {
+            "format": "bestaudio/best",
+            "outtmpl": str(_CACHE_DIR / f"{video_id}.%(ext)s"),
+            "quiet": True,
+            "no_warnings": True,
+            "postprocessors": [{
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "48",
+            }],
         }
 
-    print(f"[download] Downloading audio for {video_id}...")
-    ydl_opts = {
-        "format": "bestaudio/best",
-        "outtmpl": str(_CACHE_DIR / f"{video_id}.%(ext)s"),
-        "quiet": True,
-        "no_warnings": True,
-        "postprocessors": [{
-            "key": "FFmpegExtractAudio",
-            "preferredcodec": "mp3",
-            "preferredquality": "48",
-        }],
-    }
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+        except yt_dlp.utils.DownloadError as e:
+            print(f"ERROR: yt-dlp failed — {e}", file=sys.stderr)
+            print("Possible causes: private video, region lock, or invalid URL.", file=sys.stderr)
+            sys.exit(1)
 
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-    except yt_dlp.utils.DownloadError as e:
-        print(f"ERROR: yt-dlp failed — {e}", file=sys.stderr)
-        print("Possible causes: private video, region lock, or invalid URL.", file=sys.stderr)
-        sys.exit(1)
+        if not cached.exists():
+            print("ERROR: Downloaded audio file not found in cache/", file=sys.stderr)
+            sys.exit(1)
 
-    if not cached.exists():
-        print("ERROR: Downloaded audio file not found in cache/", file=sys.stderr)
-        sys.exit(1)
+        title = info.get("title", "Unknown Title")
+        duration = info.get("duration", 0)
+        _save_meta(video_id, title, duration)
+        meta = {"title": title, "duration": duration}
 
-    title = info.get("title", "Unknown Title")
-    duration = info.get("duration", 0)
-    _save_meta(video_id, title, duration)
+    full_duration = meta["duration"]
+    title = meta["title"]
+
+    if start_time is not None or end_time is not None:
+        audio_path = _trim_audio(cached, video_id, start_time, end_time)
+        segment_id = audio_path.stem  # e.g. "abc123_t0s-2700s"
+        seg_start = start_time or 0.0
+        seg_duration = (end_time - seg_start) if end_time is not None else max(0.0, full_duration - seg_start)
+    else:
+        audio_path = cached
+        segment_id = video_id
+        seg_duration = full_duration
 
     return {
-        "video_id": video_id,
+        "video_id": segment_id,
         "title": title,
-        "duration": duration,
-        "audio_path": cached,
+        "duration": seg_duration,
+        "audio_path": audio_path,
         "url": url,
     }
