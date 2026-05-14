@@ -1,0 +1,9 @@
+yt-dlp>=2024.1.0
+openai>=1.30.0
+anthropic>=0.25.0
+python-dotenv>=1.0.0
+pytest>=8.0.0
+pytest-mock>=3.14.0
+# Uncomment for local Whisper mode:
+# openai-whisper>=20231117
+# torch>=2.0.0
