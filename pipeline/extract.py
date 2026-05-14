@@ -1,8 +1,17 @@
 import json
 import re
 import sys
+import time
 
 CLAUDE_MODEL = "claude-opus-4-7"
+
+
+def _fmt_elapsed(seconds: float) -> str:
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    m = int(seconds // 60)
+    s = seconds % 60
+    return f"{m}m {s:.1f}s"
 
 EXTRACTION_PROMPT = """You are analyzing a transcript from a Hindi Indian stock market TV show (Zee Business) that has been translated to English. Panel members (analysts) recommend specific stocks with target prices and stop losses.
 
@@ -76,18 +85,31 @@ def call_claude(transcript_chunk: str, api_key: str) -> list[dict]:
     client = anthropic.Anthropic(api_key=api_key)
     prompt = EXTRACTION_PROMPT.replace("<<<TRANSCRIPT>>>", transcript_chunk)
     print(f"[extract] Sending {len(transcript_chunk):,} chars to Claude {CLAUDE_MODEL}...")
+    t0 = time.perf_counter()
     message = client.messages.create(
         model=CLAUDE_MODEL,
         max_tokens=8192,
         messages=[{"role": "user", "content": prompt}],
     )
+    elapsed = time.perf_counter() - t0
+    usage = getattr(message, "usage", None)
+    if usage is not None:
+        print(
+            f"[extract] Claude responded in {_fmt_elapsed(elapsed)} "
+            f"(in={usage.input_tokens} tok, out={usage.output_tokens} tok)"
+        )
+    else:
+        print(f"[extract] Claude responded in {_fmt_elapsed(elapsed)}")
     return parse_claude_response(message.content[0].text)
 
 
 def extract_recommendations(transcript: str, api_key: str) -> list[dict]:
+    t_total = time.perf_counter()
     chunks = chunk_transcript(transcript)
     if len(chunks) == 1:
-        return call_claude(chunks[0], api_key)
+        result = call_claude(chunks[0], api_key)
+        print(f"[extract] Total extract stage: {_fmt_elapsed(time.perf_counter() - t_total)}")
+        return result
     print(f"[extract] Transcript is large ({len(transcript):,} chars), splitting into {len(chunks)} chunks...")
     results: list[dict] = []
     for i, chunk in enumerate(chunks, 1):
@@ -95,4 +117,5 @@ def extract_recommendations(transcript: str, api_key: str) -> list[dict]:
         chunk_recs = call_claude(chunk, api_key)
         results = dedup_recommendations(results, chunk_recs)
     print(f"[extract] Total recommendations after dedup: {len(results)}")
+    print(f"[extract] Total extract stage: {_fmt_elapsed(time.perf_counter() - t_total)}")
     return results

@@ -2,6 +2,7 @@
 import argparse
 import os
 import sys
+import time
 
 from dotenv import load_dotenv
 
@@ -9,6 +10,14 @@ from pipeline.download import check_ffmpeg, download_audio, parse_time
 from pipeline.transcribe import transcribe
 from pipeline.extract import extract_recommendations
 from pipeline.render import write_outputs
+
+
+def _fmt_elapsed(seconds: float) -> str:
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    m = int(seconds // 60)
+    s = seconds % 60
+    return f"{m}m {s:.1f}s"
 
 
 def main() -> None:
@@ -62,8 +71,13 @@ def main() -> None:
         print("ERROR: ANTHROPIC_API_KEY not set. Add it to .env.", file=sys.stderr)
         sys.exit(1)
 
-    meta = download_audio(args.youtube_url, start_time=start_time, end_time=end_time)
+    t_pipeline = time.perf_counter()
 
+    t_stage = time.perf_counter()
+    meta = download_audio(args.youtube_url, start_time=start_time, end_time=end_time)
+    print(f"[timing] download stage: {_fmt_elapsed(time.perf_counter() - t_stage)}")
+
+    t_stage = time.perf_counter()
     transcript = transcribe(
         audio_path=meta["audio_path"],
         video_id=meta["video_id"],
@@ -71,12 +85,15 @@ def main() -> None:
         use_local=args.local,
         skip_cache=args.skip_cache,
     )
+    print(f"[timing] transcribe stage: {_fmt_elapsed(time.perf_counter() - t_stage)}")
 
+    t_stage = time.perf_counter()
     try:
         recommendations = extract_recommendations(transcript, anthropic_key)
     except ValueError as e:
         print(str(e), file=sys.stderr)
         sys.exit(1)
+    print(f"[timing] extract stage: {_fmt_elapsed(time.perf_counter() - t_stage)}")
 
     if not recommendations:
         print("[warn] No recommendations extracted from transcript.")
@@ -87,6 +104,7 @@ def main() -> None:
     print(markdown_output)
     print("=" * 70)
     print(f"\nSaved: {md_path}  |  {csv_path}")
+    print(f"[timing] total pipeline: {_fmt_elapsed(time.perf_counter() - t_pipeline)}")
 
 
 if __name__ == "__main__":

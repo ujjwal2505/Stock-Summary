@@ -2,6 +2,7 @@ import json
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
@@ -9,6 +10,14 @@ import yt_dlp
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _CACHE_DIR = _PROJECT_ROOT / "cache"
+
+
+def _fmt_elapsed(seconds: float) -> str:
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    m = int(seconds // 60)
+    s = seconds % 60
+    return f"{m}m {s:.1f}s"
 
 
 def check_ffmpeg() -> None:
@@ -104,10 +113,17 @@ def _trim_audio(source: Path, video_id: str, start_time: float | None, end_time:
         cmd += ["-t", str(end_time - start_sec)]
     cmd += ["-acodec", "copy", str(trimmed)]
 
+    t0 = time.perf_counter()
     result = subprocess.run(cmd, capture_output=True)
+    elapsed = time.perf_counter() - t0
     if result.returncode != 0:
         print(f"ERROR: ffmpeg trim failed:\n{result.stderr.decode()}", file=sys.stderr)
         sys.exit(1)
+    size_str = ""
+    if trimmed.exists():
+        size_mb = trimmed.stat().st_size / (1024 * 1024)
+        size_str = f" ({size_mb:.1f} MB)"
+    print(f"[download] ffmpeg trim done in {_fmt_elapsed(elapsed)}{size_str}")
     return trimmed
 
 
@@ -146,8 +162,10 @@ def download_audio(url: str, start_time: float | None = None, end_time: float | 
         }
 
         try:
+            t0 = time.perf_counter()
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(url, download=True)
+            dl_elapsed = time.perf_counter() - t0
         except yt_dlp.utils.DownloadError as e:
             print(f"ERROR: yt-dlp failed — {e}", file=sys.stderr)
             print("Possible causes: private video, region lock, or invalid URL.", file=sys.stderr)
@@ -156,6 +174,9 @@ def download_audio(url: str, start_time: float | None = None, end_time: float | 
         if not cached.exists():
             print("ERROR: Downloaded audio file not found in cache/", file=sys.stderr)
             sys.exit(1)
+
+        size_mb = cached.stat().st_size / (1024 * 1024)
+        print(f"[download] yt-dlp finished in {_fmt_elapsed(dl_elapsed)} ({size_mb:.1f} MB)")
 
         title = info.get("title", "Unknown Title")
         duration = info.get("duration", 0)
