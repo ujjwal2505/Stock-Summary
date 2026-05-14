@@ -20,19 +20,25 @@ def check_ffmpeg() -> None:
 
 
 def parse_time(t: str) -> float:
-    """Convert time string to seconds. Accepts HH:MM:SS, MM:SS, or plain seconds."""
+    """Convert time string to seconds. Accepts HH:MM:SS, MM:SS, or plain seconds.
+    Negative values are rejected — time positions in a video are non-negative."""
     t = t.strip()
     if ":" in t:
         parts = t.split(":")
         if len(parts) == 2:
-            return int(parts[0]) * 60 + float(parts[1])
-        if len(parts) == 3:
-            return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
-        raise ValueError(f"Invalid time format: {t!r}")
-    try:
-        return float(t)
-    except ValueError:
-        raise ValueError(f"Invalid time format: {t!r}")
+            value = int(parts[0]) * 60 + float(parts[1])
+        elif len(parts) == 3:
+            value = int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+        else:
+            raise ValueError(f"Invalid time format: {t!r}")
+    else:
+        try:
+            value = float(t)
+        except ValueError:
+            raise ValueError(f"Invalid time format: {t!r}")
+    if value < 0 or t.startswith("-"):
+        raise ValueError(f"Time must be non-negative, got negative value: {t!r}")
+    return value
 
 
 def extract_video_id(url: str) -> str:
@@ -159,11 +165,19 @@ def download_audio(url: str, start_time: float | None = None, end_time: float | 
     full_duration = meta["duration"]
     title = meta["title"]
 
+    # Normalize a zero-start no-op: --start-time 0 with no --end-time is the full video.
+    # Without this, ffmpeg would copy the full file under a different name for nothing.
+    if start_time == 0.0 and end_time is None:
+        start_time = None
+
     if start_time is not None or end_time is not None:
         audio_path = _trim_audio(cached, video_id, start_time, end_time)
         segment_id = audio_path.stem  # e.g. "abc123_t0s-2700s"
         seg_start = start_time or 0.0
-        seg_duration = (end_time - seg_start) if end_time is not None else max(0.0, full_duration - seg_start)
+        # Clamp end_time to actual video length so duration reported in the header
+        # reflects the real trimmed audio, not the (possibly inflated) CLI argument.
+        effective_end = min(end_time, full_duration) if end_time is not None else full_duration
+        seg_duration = max(0.0, effective_end - seg_start)
     else:
         audio_path = cached
         segment_id = video_id
