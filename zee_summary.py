@@ -47,16 +47,37 @@ def main() -> None:
         metavar="TIME",
         help="End of the segment to transcribe (e.g. 45:00 or 2700). Discards audio after this point.",
     )
+    parser.add_argument(
+        "--start-before",
+        metavar="TIME",
+        help="Live streams only: how far before now to start (e.g. 6:00:00 = 6 hours ago).",
+    )
+    parser.add_argument(
+        "--end-before",
+        metavar="TIME",
+        help="Live streams only: how far before now to end (e.g. 4:00:00 = 4 hours ago). Defaults to now.",
+    )
+    parser.add_argument(
+        "--cookies-from-browser",
+        metavar="BROWSER",
+        help="Browser to pull cookies from for YouTube auth (e.g. chrome, firefox, safari).",
+    )
     args = parser.parse_args()
 
     start_time = parse_time(args.start_time) if args.start_time else None
     end_time = parse_time(args.end_time) if args.end_time else None
+    start_before = parse_time(args.start_before) if args.start_before else None
+    end_before = parse_time(args.end_before) if args.end_before else None
 
     if start_time is not None and end_time is not None and end_time <= start_time:
         print(
             f"ERROR: --end-time ({args.end_time}) must be greater than --start-time ({args.start_time}).",
             file=sys.stderr,
         )
+        sys.exit(1)
+
+    if (start_time is not None or end_time is not None) and (start_before is not None or end_before is not None):
+        print("ERROR: --start-time/--end-time and --start-before/--end-before cannot be used together.", file=sys.stderr)
         sys.exit(1)
 
     check_ffmpeg()
@@ -74,7 +95,9 @@ def main() -> None:
     t_pipeline = time.perf_counter()
 
     t_stage = time.perf_counter()
-    meta = download_audio(args.youtube_url, start_time=start_time, end_time=end_time)
+    meta = download_audio(args.youtube_url, start_time=start_time, end_time=end_time,
+                          start_before=start_before, end_before=end_before,
+                          cookies_from_browser=args.cookies_from_browser)
     print(f"[timing] download stage: {_fmt_elapsed(time.perf_counter() - t_stage)}")
 
     t_stage = time.perf_counter()

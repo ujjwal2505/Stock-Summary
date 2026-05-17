@@ -13,7 +13,17 @@ def _fmt_elapsed(seconds: float) -> str:
     s = seconds % 60
     return f"{m}m {s:.1f}s"
 
-EXTRACTION_PROMPT = """You are analyzing a transcript from a Hindi Indian stock market TV show (Zee Business) that has been translated to English. Panel members (analysts) recommend specific stocks with target prices and stop losses.
+EXTRACTION_PROMPT = """You are analyzing a transcript from a Hindi Indian stock market TV show (Zee Business). Panel members (analysts) recommend specific stocks with target prices and stop losses.
+
+The transcript may be in Hindi (Devanagari script), English, or a mix of both — this depends on how it was transcribed. Understand and extract from whichever language is present.
+
+Common Hindi trading terms to recognise:
+- खरीद / खरीदारी / बाई करें = BUY
+- बेच / बेचना / सेल = SELL
+- होल्ड / होल्ड करें = HOLD
+- टारगेट / टागेट = target price
+- स्टॉप लॉस / स्टॉपलॉस / SL = stop loss
+- इंट्राडे = intraday  |  शॉर्ट टर्म = short-term  |  पोजिशनल = positional
 
 Extract EVERY concrete stock recommendation into a structured list. For each recommendation, capture:
 
@@ -23,7 +33,7 @@ Extract EVERY concrete stock recommendation into a structured list. For each rec
 - **stop_loss**: The stop loss price in INR (number only, or null if not given)
 - **timeframe**: e.g. "intraday", "short-term", "1-2 weeks", "positional", "long-term", or null
 - **analyst_name**: Name of the panel member giving the recommendation, or "Unknown" if unclear
-- **rationale**: 1-2 sentence summary of WHY they recommend it (technical setup, news, results, etc.)
+- **rationale**: 1-2 sentence summary in English of WHY they recommend it (technical setup, news, results, etc.)
 - **confidence**: HIGH if all key fields (action + target OR stop loss) are clearly stated; MEDIUM if action is clear but levels are vague; LOW if it's more of a general view than a concrete call
 
 CRITICAL RULES:
@@ -33,6 +43,7 @@ CRITICAL RULES:
 4. If the same stock is recommended by multiple analysts, create a separate entry for each.
 5. Translate Indian number conventions correctly: "450 ka target" = target 450; "SL 420" = stop loss 420.
 6. If transcription is garbled but you can confidently infer the stock name from context (e.g. "Reliance" misheard as "Riliance"), correct it. If you cannot confidently infer it, skip the recommendation rather than guess.
+7. Always write the rationale field in English regardless of the transcript language.
 
 Return your answer as a JSON array of objects with the exact field names above. Return ONLY the JSON, no preamble or explanation.
 

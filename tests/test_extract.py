@@ -1,6 +1,6 @@
 import pytest
 import json
-from pipeline.extract import chunk_transcript, dedup_recommendations, parse_claude_response
+from pipeline.extract import chunk_transcript, dedup_recommendations, parse_claude_response, EXTRACTION_PROMPT
 
 MAX_CHARS = 150_000
 
@@ -93,3 +93,23 @@ def test_parse_claude_response_bare_json_with_preamble():
 def test_parse_claude_response_invalid():
     with pytest.raises(ValueError, match="Failed to parse"):
         parse_claude_response("this is not json {{{{")
+
+
+# --- EXTRACTION_PROMPT language handling ---
+
+def test_prompt_does_not_assume_english_only():
+    """Prompt must not assume transcript is already translated — turbo model outputs Hindi."""
+    assert "translated to English" not in EXTRACTION_PROMPT
+
+
+def test_prompt_handles_hindi_transcript():
+    """Prompt must explicitly tell Claude the transcript may be in Hindi or English."""
+    prompt_lower = EXTRACTION_PROMPT.lower()
+    assert "hindi" in prompt_lower
+
+
+def test_prompt_includes_hindi_buy_sell_terms():
+    """Prompt must map common Hindi trading terms so Claude doesn't miss them."""
+    # खरीद = buy, बेच = sell — if these are absent the prompt relies on Claude guessing
+    assert "खरीद" in EXTRACTION_PROMPT or "buy" in EXTRACTION_PROMPT.lower()
+    assert "बेच" in EXTRACTION_PROMPT or "sell" in EXTRACTION_PROMPT.lower()

@@ -127,12 +127,118 @@ def _trim_audio(source: Path, video_id: str, start_time: float | None, end_time:
     return trimmed
 
 
-def download_audio(url: str, start_time: float | None = None, end_time: float | None = None) -> dict:
+def _cookies_opt(cookies_from_browser: str | None) -> dict:
+    return {"cookiesfrombrowser": (cookies_from_browser,)} if cookies_from_browser else {}
+
+
+def _download_live_segment(
+    url: str,
+    video_id: str,
+    start_before: float,
+    end_before: float | None,
+    cookies_from_browser: str | None = None,
+) -> dict:
+    """Download a time-bounded slice of an ongoing live stream using relative-to-now offsets."""
+    try:
+        with yt_dlp.YoutubeDL({"quiet": True, **_cookies_opt(cookies_from_browser)}) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except yt_dlp.utils.DownloadError as e:
+        print(f"ERROR: yt-dlp failed — {e}", file=sys.stderr)
+        print("Possible causes: private video, region lock, cookie auth required, or invalid URL.", file=sys.stderr)
+        sys.exit(1)
+
+    if not (info.get("is_live") or info.get("live_status") == "is_live"):
+        print(
+            "ERROR: --start-before/--end-before are only valid for live streams. "
+            "Use --start-time/--end-time for regular videos.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    stream_elapsed = time.time() - info["release_timestamp"]
+
+    if start_before > stream_elapsed:
+        print(
+            f"ERROR: --start-before ({start_before:.0f}s) exceeds stream duration "
+            f"({stream_elapsed:.0f}s). Stream has only been running for {_fmt_elapsed(stream_elapsed)}.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if end_before is not None and start_before <= end_before:
+        print(
+            f"ERROR: --start-before ({start_before:.0f}s) must be greater than "
+            f"--end-before ({end_before:.0f}s). Start must be further back in time than end.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    abs_start = stream_elapsed - start_before
+    abs_end = stream_elapsed - (end_before or 0.0)
+    seg_duration = abs_end - abs_start
+    title = info.get("title", "Unknown Title")
+
+    seg_path = _CACHE_DIR / f"{video_id}_t{int(abs_start)}s-{int(abs_end)}s.mp3"
+    segment_id = seg_path.stem
+
+    if seg_path.exists():
+        print(f"[download] Using cached live segment: {seg_path.name}")
+        return {"video_id": segment_id, "title": title, "duration": seg_duration, "audio_path": seg_path, "url": url}
+
+    print(f"[download] Downloading live segment ({int(abs_start)}s–{int(abs_end)}s from stream start)...")
+    ydl_opts = {
+        # Prefer HLS (m3u8) streams for live — they don't require n-challenge solving.
+        "format": "bestaudio[protocol=m3u8_native]/bestaudio[protocol=m3u8]/bestaudio/best",
+        "concurrent_fragment_downloads": 4,
+        "outtmpl": str(_CACHE_DIR / f"{video_id}_t{int(abs_start)}s-{int(abs_end)}s.%(ext)s"),
+        "quiet": True,
+        "no_warnings": True,
+        "download_ranges": yt_dlp.utils.download_range_func(None, [(abs_start, abs_end)]),
+        "postprocessors": [{
+            "key": "FFmpegExtractAudio",
+            "preferredcodec": "mp3",
+            "preferredquality": "48",
+        }],
+        **_cookies_opt(cookies_from_browser),
+    }
+
+    t0 = time.perf_counter()
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.extract_info(url, download=True)
+    except yt_dlp.utils.DownloadError as e:
+        print(f"ERROR: yt-dlp failed — {e}", file=sys.stderr)
+        print("Possible causes: private video, region lock, or invalid URL.", file=sys.stderr)
+        sys.exit(1)
+    elapsed = time.perf_counter() - t0
+
+    size_str = ""
+    if seg_path.exists():
+        size_mb = seg_path.stat().st_size / (1024 * 1024)
+        size_str = f" ({size_mb:.1f} MB)"
+    print(f"[download] Live segment downloaded in {_fmt_elapsed(elapsed)}{size_str}")
+
+    return {"video_id": segment_id, "title": title, "duration": seg_duration, "audio_path": seg_path, "url": url}
+
+
+def download_audio(
+    url: str,
+    start_time: float | None = None,
+    end_time: float | None = None,
+    start_before: float | None = None,
+    end_before: float | None = None,
+    cookies_from_browser: str | None = None,
+) -> dict:
     """Download audio as mp3 at 48kbps (~20MB/hr, under OpenAI 25MB limit).
     Returns metadata dict: video_id, title, duration, audio_path, url.
-    If start_time/end_time are given, trims the audio and encodes the range in video_id."""
+    For VODs: use start_time/end_time (absolute offsets from video start).
+    For live streams: use start_before/end_before (seconds before now)."""
     video_id = extract_video_id(url)
     _CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+    if start_before is not None:
+        return _download_live_segment(url, video_id, start_before, end_before, cookies_from_browser)
+
     cached = get_audio_cache_path(video_id, "mp3")
 
     if cached.exists():
@@ -140,7 +246,7 @@ def download_audio(url: str, start_time: float | None = None, end_time: float | 
         meta = _load_meta(video_id)
         if meta is None:
             # Sidecar missing (pre-sidecar cache) — fetch metadata from network once
-            with yt_dlp.YoutubeDL({"quiet": True}) as ydl:
+            with yt_dlp.YoutubeDL({"quiet": True, **_cookies_opt(cookies_from_browser)}) as ydl:
                 info = ydl.extract_info(url, download=False)
             meta = {
                 "title": info.get("title", "Unknown Title"),
@@ -148,6 +254,23 @@ def download_audio(url: str, start_time: float | None = None, end_time: float | 
             }
             _save_meta(video_id, meta["title"], meta["duration"])
     else:
+        # Pre-check: detect live streams before starting a potentially infinite download
+        try:
+            with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, **_cookies_opt(cookies_from_browser)}) as ydl:
+                pre_info = ydl.extract_info(url, download=False)
+        except yt_dlp.utils.DownloadError as e:
+            print(f"ERROR: yt-dlp failed — {e}", file=sys.stderr)
+            print("Possible causes: private video, region lock, cookie auth required, or invalid URL.", file=sys.stderr)
+            sys.exit(1)
+
+        if pre_info.get("is_live") or pre_info.get("live_status") == "is_live":
+            print(
+                "ERROR: Live stream detected. Use --start-before to specify how far back to start.",
+                file=sys.stderr,
+            )
+            print("  Example: --start-before 6:00:00 --end-before 4:00:00", file=sys.stderr)
+            sys.exit(1)
+
         print(f"[download] Downloading audio for {video_id}...")
         ydl_opts = {
             "format": "bestaudio/best",
@@ -159,12 +282,13 @@ def download_audio(url: str, start_time: float | None = None, end_time: float | 
                 "preferredcodec": "mp3",
                 "preferredquality": "48",
             }],
+            **_cookies_opt(cookies_from_browser),
         }
 
         try:
             t0 = time.perf_counter()
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=True)
+                ydl.extract_info(url, download=True)
             dl_elapsed = time.perf_counter() - t0
         except yt_dlp.utils.DownloadError as e:
             print(f"ERROR: yt-dlp failed — {e}", file=sys.stderr)
@@ -178,8 +302,8 @@ def download_audio(url: str, start_time: float | None = None, end_time: float | 
         size_mb = cached.stat().st_size / (1024 * 1024)
         print(f"[download] yt-dlp finished in {_fmt_elapsed(dl_elapsed)} ({size_mb:.1f} MB)")
 
-        title = info.get("title", "Unknown Title")
-        duration = info.get("duration", 0)
+        title = pre_info.get("title", "Unknown Title")
+        duration = pre_info.get("duration", 0)
         _save_meta(video_id, title, duration)
         meta = {"title": title, "duration": duration}
 

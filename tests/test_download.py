@@ -1,6 +1,6 @@
 import pytest
 from pathlib import Path
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch, MagicMock, call
 from pipeline.download import extract_video_id, get_audio_cache_path, check_ffmpeg, parse_time, get_trimmed_audio_cache_path
 
 
@@ -317,3 +317,306 @@ def test_trim_audio_exits_on_ffmpeg_failure(tmp_path):
          patch("pipeline.download.subprocess.run", return_value=failed):
         with pytest.raises(SystemExit):
             _trim_audio(source, "abc", start_time=0.0, end_time=100.0)
+
+
+# --- live stream tests ---
+
+_FAKE_STREAM_START_TS = 1_747_000_000
+_FAKE_NOW = float(_FAKE_STREAM_START_TS + 28_800)  # stream has been live 8 hours
+_FAKE_ELAPSED = 28_800.0                            # 8 hours in seconds
+
+
+def _live_info():
+    return {
+        "title": "Live Business Show",
+        "is_live": True,
+        "live_status": "is_live",
+        "release_timestamp": _FAKE_STREAM_START_TS,
+        "duration": -1,
+    }
+
+
+def _vod_info():
+    return {
+        "title": "Business Show VOD",
+        "is_live": False,
+        "live_status": "not_live",
+        "release_timestamp": _FAKE_STREAM_START_TS,
+        "duration": 3600,
+    }
+
+
+def _make_ydl_mock(info):
+    mock_ydl = MagicMock()
+    mock_ydl.__enter__ = MagicMock(return_value=mock_ydl)
+    mock_ydl.__exit__ = MagicMock(return_value=False)
+    mock_ydl.extract_info.return_value = info
+    return mock_ydl
+
+
+def test_live_stream_computes_abs_times_and_segment_id(tmp_path):
+    """start_before/end_before are converted to absolute stream offsets for segment_id and duration."""
+    from pipeline.download import download_audio
+
+    start_before = 21_600.0  # 6 hours ago
+    end_before = 14_400.0    # 4 hours ago
+    abs_start = int(_FAKE_ELAPSED - start_before)   # 7200
+    abs_end = int(_FAKE_ELAPSED - end_before)        # 14400
+
+    mock_ydl = _make_ydl_mock(_live_info())
+    with patch("pipeline.download._CACHE_DIR", tmp_path), \
+         patch("time.time", return_value=_FAKE_NOW), \
+         patch("pipeline.download.yt_dlp.YoutubeDL", return_value=mock_ydl):
+        result = download_audio(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            start_before=start_before,
+            end_before=end_before,
+        )
+
+    assert result["video_id"] == f"dQw4w9WgXcQ_t{abs_start}s-{abs_end}s"
+    assert result["duration"] == pytest.approx(abs_end - abs_start)
+    assert result["title"] == "Live Business Show"
+
+
+def test_live_stream_end_before_defaults_to_now(tmp_path):
+    """Omitting end_before captures up to the current live moment."""
+    from pipeline.download import download_audio
+
+    start_before = 14_400.0  # 4 hours ago
+    abs_start = int(_FAKE_ELAPSED - start_before)
+    abs_end = int(_FAKE_ELAPSED)  # now
+
+    mock_ydl = _make_ydl_mock(_live_info())
+    with patch("pipeline.download._CACHE_DIR", tmp_path), \
+         patch("time.time", return_value=_FAKE_NOW), \
+         patch("pipeline.download.yt_dlp.YoutubeDL", return_value=mock_ydl):
+        result = download_audio(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            start_before=start_before,
+        )
+
+    assert result["video_id"] == f"dQw4w9WgXcQ_t{abs_start}s-{abs_end}s"
+    assert result["duration"] == pytest.approx(abs_end - abs_start)
+
+
+def test_live_stream_uses_concurrent_fragment_downloads(tmp_path):
+    """Live segment download must request parallel HLS chunk downloads to reduce latency."""
+    from pipeline.download import download_audio
+
+    mock_ydl = _make_ydl_mock(_live_info())
+    ydl_class_mock = MagicMock(return_value=mock_ydl)
+
+    with patch("pipeline.download._CACHE_DIR", tmp_path), \
+         patch("time.time", return_value=_FAKE_NOW), \
+         patch("pipeline.download.yt_dlp.YoutubeDL", ydl_class_mock):
+        download_audio(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            start_before=7_200.0,
+            end_before=3_600.0,
+        )
+
+    download_opts = next(
+        c[0][0] for c in ydl_class_mock.call_args_list if "download_ranges" in c[0][0]
+    )
+    assert download_opts.get("concurrent_fragment_downloads", 1) > 1
+
+
+def test_live_stream_passes_download_ranges_to_ytdlp(tmp_path):
+    """yt-dlp opts must contain a callable download_ranges for the computed time window."""
+    from pipeline.download import download_audio
+
+    mock_ydl = _make_ydl_mock(_live_info())
+    ydl_class_mock = MagicMock(return_value=mock_ydl)
+
+    with patch("pipeline.download._CACHE_DIR", tmp_path), \
+         patch("time.time", return_value=_FAKE_NOW), \
+         patch("pipeline.download.yt_dlp.YoutubeDL", ydl_class_mock):
+        download_audio(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            start_before=21_600.0,
+            end_before=14_400.0,
+        )
+
+    # The download call (not the info-only call) must include download_ranges
+    download_opts = next(
+        c[0][0] for c in ydl_class_mock.call_args_list if "download_ranges" in c[0][0]
+    )
+    assert callable(download_opts["download_ranges"])
+
+
+def test_live_stream_does_not_call_trim_audio(tmp_path):
+    """_trim_audio must never be invoked for live stream downloads."""
+    from pipeline.download import download_audio
+
+    mock_ydl = _make_ydl_mock(_live_info())
+    with patch("pipeline.download._CACHE_DIR", tmp_path), \
+         patch("time.time", return_value=_FAKE_NOW), \
+         patch("pipeline.download.yt_dlp.YoutubeDL", return_value=mock_ydl), \
+         patch("pipeline.download._trim_audio") as mock_trim:
+        download_audio(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            start_before=21_600.0,
+            end_before=14_400.0,
+        )
+
+    mock_trim.assert_not_called()
+
+
+def test_live_stream_duration_ignores_ytdlp_sentinel(tmp_path):
+    """seg_duration must equal abs_end - abs_start, never come from yt-dlp's -1 sentinel."""
+    from pipeline.download import download_audio
+
+    start_before = 7_200.0  # 2 hours
+    end_before = 3_600.0    # 1 hour
+    expected_duration = start_before - end_before  # 3600 s
+
+    mock_ydl = _make_ydl_mock(_live_info())  # duration=-1 in info
+    with patch("pipeline.download._CACHE_DIR", tmp_path), \
+         patch("time.time", return_value=_FAKE_NOW), \
+         patch("pipeline.download.yt_dlp.YoutubeDL", return_value=mock_ydl):
+        result = download_audio(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            start_before=start_before,
+            end_before=end_before,
+        )
+
+    assert result["duration"] == pytest.approx(expected_duration)
+
+
+def test_live_stream_error_start_before_exceeds_elapsed(tmp_path, capsys):
+    """start_before larger than stream elapsed time must exit with a clear error."""
+    from pipeline.download import download_audio
+
+    mock_ydl = _make_ydl_mock(_live_info())  # stream elapsed = 8h = 28800s
+    with patch("pipeline.download._CACHE_DIR", tmp_path), \
+         patch("time.time", return_value=_FAKE_NOW), \
+         patch("pipeline.download.yt_dlp.YoutubeDL", return_value=mock_ydl):
+        with pytest.raises(SystemExit):
+            download_audio(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                start_before=30_000.0,  # 8.3 hours — exceeds 8h stream
+            )
+
+    assert "start-before" in capsys.readouterr().err.lower()
+
+
+def test_live_stream_error_start_before_not_greater_than_end_before(tmp_path, capsys):
+    """start_before must exceed end_before; equal or reversed values must exit with an error."""
+    from pipeline.download import download_audio
+
+    mock_ydl = _make_ydl_mock(_live_info())
+    with patch("pipeline.download._CACHE_DIR", tmp_path), \
+         patch("time.time", return_value=_FAKE_NOW), \
+         patch("pipeline.download.yt_dlp.YoutubeDL", return_value=mock_ydl):
+        with pytest.raises(SystemExit):
+            download_audio(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                start_before=3_600.0,
+                end_before=7_200.0,  # end_before > start_before — invalid
+            )
+
+    assert "end-before" in capsys.readouterr().err.lower()
+
+
+def test_start_before_on_non_live_video_errors(tmp_path, capsys):
+    """--start-before on a VOD must exit with an error mentioning live streams."""
+    from pipeline.download import download_audio
+
+    mock_ydl = _make_ydl_mock(_vod_info())
+    with patch("pipeline.download._CACHE_DIR", tmp_path), \
+         patch("time.time", return_value=_FAKE_NOW), \
+         patch("pipeline.download.yt_dlp.YoutubeDL", return_value=mock_ydl):
+        with pytest.raises(SystemExit):
+            download_audio(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                start_before=3_600.0,
+            )
+
+    assert "live" in capsys.readouterr().err.lower()
+
+
+def test_live_stream_without_start_before_errors(tmp_path, capsys):
+    """A live URL without --start-before must error before attempting any download."""
+    from pipeline.download import download_audio
+
+    mock_ydl = _make_ydl_mock(_live_info())
+    with patch("pipeline.download._CACHE_DIR", tmp_path), \
+         patch("pipeline.download.yt_dlp.YoutubeDL", return_value=mock_ydl):
+        with pytest.raises(SystemExit):
+            download_audio("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+
+    assert "live" in capsys.readouterr().err.lower()
+
+
+# --- cookies_from_browser tests ---
+
+def test_cookies_from_browser_passed_to_live_download_opts(tmp_path):
+    """cookies_from_browser must appear as cookiesfrombrowser tuple in every yt-dlp call for live path."""
+    from pipeline.download import download_audio
+
+    mock_ydl = _make_ydl_mock(_live_info())
+    ydl_class_mock = MagicMock(return_value=mock_ydl)
+
+    with patch("pipeline.download._CACHE_DIR", tmp_path), \
+         patch("time.time", return_value=_FAKE_NOW), \
+         patch("pipeline.download.yt_dlp.YoutubeDL", ydl_class_mock):
+        download_audio(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            start_before=7_200.0,
+            end_before=3_600.0,
+            cookies_from_browser="chrome",
+        )
+
+    for c in ydl_class_mock.call_args_list:
+        opts = c[0][0]
+        assert opts.get("cookiesfrombrowser") == ("chrome",), \
+            f"cookiesfrombrowser missing or wrong in opts: {opts}"
+
+
+def test_cookies_from_browser_passed_to_vod_precheck_and_download_opts(tmp_path):
+    """cookies_from_browser must appear in both the pre-check and the actual download yt-dlp calls."""
+    from pipeline.download import download_audio
+
+    mock_ydl = _make_ydl_mock(_vod_info())
+    ydl_class_mock = MagicMock(return_value=mock_ydl)
+
+    # Pre-create the audio file so the "file not found" guard doesn't trigger
+    # (we want to test that the download opts include cookies, not that the file exists)
+    fake_audio = tmp_path / "dQw4w9WgXcQ.mp3"
+
+    with patch("pipeline.download._CACHE_DIR", tmp_path), \
+         patch("pipeline.download.yt_dlp.YoutubeDL", ydl_class_mock):
+        # The download call will "succeed" (mock) then fail at file-not-found.
+        # We only care that the opts were built correctly before the exit.
+        with pytest.raises(SystemExit):
+            download_audio(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                cookies_from_browser="firefox",
+            )
+
+    for c in ydl_class_mock.call_args_list:
+        opts = c[0][0]
+        assert opts.get("cookiesfrombrowser") == ("firefox",), \
+            f"cookiesfrombrowser missing or wrong in opts: {opts}"
+
+
+def test_cookies_from_browser_none_omits_key(tmp_path):
+    """When cookies_from_browser is not given, cookiesfrombrowser must not appear in yt-dlp opts."""
+    from pipeline.download import download_audio
+
+    mock_ydl = _make_ydl_mock(_live_info())
+    ydl_class_mock = MagicMock(return_value=mock_ydl)
+
+    with patch("pipeline.download._CACHE_DIR", tmp_path), \
+         patch("time.time", return_value=_FAKE_NOW), \
+         patch("pipeline.download.yt_dlp.YoutubeDL", ydl_class_mock):
+        download_audio(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            start_before=7_200.0,
+            end_before=3_600.0,
+        )
+
+    for c in ydl_class_mock.call_args_list:
+        opts = c[0][0]
+        assert "cookiesfrombrowser" not in opts, \
+            f"cookiesfrombrowser should be absent when not set, got: {opts}"
