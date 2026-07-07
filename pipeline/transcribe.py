@@ -63,11 +63,14 @@ def transcribe_local(audio_path: Path) -> str:
         print("       (Requires Apple Silicon Mac and macOS 13.5+)", file=sys.stderr)
         sys.exit(1)
     size_mb = audio_path.stat().st_size / (1024 * 1024)
+    model_name = MLX_WHISPER_MODEL.split("/")[-1]
+    model_cached = (Path.home() / ".cache" / "huggingface" / "hub" / f"models--mlx-community--{model_name}").exists()
     print(
-        f"[transcribe] Running mlx-whisper {MLX_WHISPER_MODEL.split('/')[-1]} on {size_mb:.1f} MB "
+        f"[transcribe] Running mlx-whisper {model_name} on {size_mb:.1f} MB "
         f"(translate: Hindi → English)..."
     )
-    print("[transcribe] First run will download ~1.5 GB to ~/.cache/huggingface/")
+    if not model_cached:
+        print("[transcribe] First run: downloading ~1.5 GB to ~/.cache/huggingface/ ...")
     t0 = time.perf_counter()
     result = mlx_whisper.transcribe(
         str(audio_path),
